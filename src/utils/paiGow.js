@@ -69,41 +69,38 @@ export const TILES = [
 
 TILES.forEach((t, i) => t.index = i);
 
-let cachedHouseWayMap = null;
+// 兩張牌的排名結果只有 C(32,2)=496 種組合，但在建表過程中會被重複查詢數十萬次，
+// 故快取每一對牌的計算結果 (以牌的 index 為 key)，避免重複跑 calculateHandRank。
+let pairRankCache = null;
 
-export const getAllHouseWayCombinations = () => {
-  if (cachedHouseWayMap) return cachedHouseWayMap;
-
-  // Generate all 35,960 combinations
-  const houseWayMap = new Map();
-  const n = TILES.length;
-  for (let i = 0; i < n - 3; i++) {
-    for (let j = i + 1; j < n - 2; j++) {
-      for (let k = j + 1; k < n - 1; k++) {
-        for (let l = k + 1; l < n; l++) {
-          const hand = [TILES[i], TILES[j], TILES[k], TILES[l]];
-          const evals = evaluateAllVariations(hand);
-          const best = getHouseWayBest(hand, evals); // We need to extract logic
-
-          // Use a 32-bit bitmask as the key for O(1) lookups
-          const key = (1 << i) | (1 << j) | (1 << k) | (1 << l);
-          houseWayMap.set(key, best);
-        }
-      }
-    }
+const getCachedPairRank = (t1, t2) => {
+  if (!pairRankCache) pairRankCache = new Array(TILES.length * TILES.length);
+  const i = t1.index, j = t2.index;
+  const lo = i < j ? i : j;
+  const hi = i < j ? j : i;
+  const key = lo * TILES.length + hi;
+  let cached = pairRankCache[key];
+  if (!cached) {
+    cached = calculateHandRank(TILES[lo], TILES[hi]);
+    pairRankCache[key] = cached;
   }
-
-  cachedHouseWayMap = houseWayMap;
-  return cachedHouseWayMap;
+  // rankValue/type/points 皆與牌的傳入順序無關，只有 tiles 陣列順序需要還原
+  return i < j ? cached : { ...cached, tiles: [t1, t2] };
 };
 
+let cachedHouseWayMap = null;
 let cachedUniqueEvalsMap = null;
+let combinationCachesBuilt = false;
 
-export const getAllUniqueEvalsCombinations = () => {
-  if (cachedUniqueEvalsMap) return cachedUniqueEvalsMap;
+// 建立兩份查詢表共用同一次 35,960 組合的遍歷與去重計算，避免重複工作。
+// 快取內只保留下游實際會用到的數字 (rankValue)，而非整個 eval 物件，大幅降低記憶體用量。
+const buildCombinationCaches = () => {
+  if (combinationCachesBuilt) return;
 
+  const houseWayMap = new Map();
   const uniqueEvalsMap = new Map();
   const n = TILES.length;
+
   for (let i = 0; i < n - 3; i++) {
     for (let j = i + 1; j < n - 2; j++) {
       for (let k = j + 1; k < n - 1; k++) {
@@ -112,25 +109,27 @@ export const getAllUniqueEvalsCombinations = () => {
           const evals = evaluateAllVariations(hand);
 
           const uniqueEvals = [];
-          const keys = new Set();
+          const seenKeys = new Set();
           for (const ev of evals) {
             const frontKey = ev.front.tiles.map(t => t.name).sort().join(',');
             const rearKey = ev.rear.tiles.map(t => t.name).sort().join(',');
             const fullKey = [frontKey, rearKey].sort().join('|');
-            if (!keys.has(fullKey)) {
-              keys.add(fullKey);
+            if (!seenKeys.has(fullKey)) {
+              seenKeys.add(fullKey);
               uniqueEvals.push(ev);
             }
           }
+
+          const houseWayBest = getHouseWayBest(hand, uniqueEvals);
 
           // 排除對手的無效排列 (被絕對支配的劣勢策略)
           const optimalOppEvals = [];
           for (let oi = 0; oi < uniqueEvals.length; oi++) {
             let isDominated = false;
+            const evB = uniqueEvals[oi];
             for (let oj = 0; oj < uniqueEvals.length; oj++) {
               if (oi === oj) continue;
               const evA = uniqueEvals[oj];
-              const evB = uniqueEvals[oi];
 
               const frontGE = evA.front.rankValue >= evB.front.rankValue;
               const rearGE = evA.rear.rankValue >= evB.rear.rankValue;
@@ -143,18 +142,33 @@ export const getAllUniqueEvalsCombinations = () => {
               }
             }
             if (!isDominated) {
-              optimalOppEvals.push(uniqueEvals[oi]);
+              optimalOppEvals.push([evB.front.rankValue, evB.rear.rankValue]);
             }
           }
 
           const key = (1 << i) | (1 << j) | (1 << k) | (1 << l);
+          houseWayMap.set(key, {
+            front: { rankValue: houseWayBest.front.rankValue },
+            rear: { rankValue: houseWayBest.rear.rankValue },
+          });
           uniqueEvalsMap.set(key, optimalOppEvals);
         }
       }
     }
   }
 
+  cachedHouseWayMap = houseWayMap;
   cachedUniqueEvalsMap = uniqueEvalsMap;
+  combinationCachesBuilt = true;
+};
+
+export const getAllHouseWayCombinations = () => {
+  buildCombinationCaches();
+  return cachedHouseWayMap;
+};
+
+export const getAllUniqueEvalsCombinations = () => {
+  buildCombinationCaches();
   return cachedUniqueEvalsMap;
 };
 
@@ -236,8 +250,8 @@ export const evaluateAllVariations = (handTiles) => {
   ];
 
   return variations.map(v => {
-    let r1 = calculateHandRank(v.frontOrig[0], v.frontOrig[1]);
-    let r2 = calculateHandRank(v.rearOrig[0], v.rearOrig[1]);
+    let r1 = getCachedPairRank(v.frontOrig[0], v.frontOrig[1]);
+    let r2 = getCachedPairRank(v.rearOrig[0], v.rearOrig[1]);
 
     // 排列：規定後段必須大於等於前段
     if (r1.rankValue > r2.rankValue) {
@@ -656,12 +670,9 @@ export const analyzeHand = (handTiles, discardPile = []) => {
     evaluated[i].isDominated = evaluated[i] !== houseWayBest ? isDominated : false;
   }
 
-  // 計算預期勝率 (包含所有排列的結果)
-  const winRates = calculateWinRates(handTiles, evaluated, discardPile);
-
-  // === Game Theory Matrix Solver (Grid Search Approximation) ===
-  // We want to find the optimal mixed strategy over `evaluated` (player variations).
-  // Strategy: [p1, p2, p3] where sum(p) = 1.
+  // === 對手手牌分析：單一迴圈同時算出 (1) 對抗嚴格 House Way 的勝率統計，
+  // 以及 (2) Game Theory 用的 payoff matrix。兩者原本各自掃過同樣的 20,475 種
+  // 對手手牌組合，合併後只需掃一次。
   // For each opponent hand (4 remaining tiles), opponent knows their hand and our discard pile, but not our hand.
   // Opponent picks the split that minimizes our expected payout.
 
@@ -669,55 +680,82 @@ export const analyzeHand = (handTiles, discardPile = []) => {
   const remainingTiles = TILES.filter(t => !knownTileIds.has(t.id));
   const n = remainingTiles.length;
 
-  // 1. Precompute payoff matrices for every possible opponent hand
-  const hwMap = getAllHouseWayCombinations(); // Use this to get valid splits, we'll evaluate ALL their splits
+  const hwMap = getAllHouseWayCombinations();
   const uniqueEvalsMap = getAllUniqueEvalsCombinations();
-  const oppHandMatrices = [];
+
+  const stats = evaluated.map(() => ({ wins: 0, ties: 0, losses: 0 }));
+  let totalCombinations = 0;
+  const uniqueMatricesMap = new Map();
 
   for (let i = 0; i < n - 3; i++) {
     for (let j = i + 1; j < n - 2; j++) {
       for (let k = j + 1; k < n - 1; k++) {
         for (let l = k + 1; l < n; l++) {
+          totalCombinations++;
           const oppKey = (1 << remainingTiles[i].index) | (1 << remainingTiles[j].index) | (1 << remainingTiles[k].index) | (1 << remainingTiles[l].index);
-          const oppUniqueEvals = uniqueEvalsMap.get(oppKey);
 
-          // Matrix M [playerVarIndex][oppVarIndex] = payoff for player
-          const matrix = [];
-          for (let pi = 0; pi < evaluated.length; pi++) {
-            const pEval = evaluated[pi];
-            matrix[pi] = [];
-            for (let oi = 0; oi < oppUniqueEvals.length; oi++) {
-              const oEval = oppUniqueEvals[oi];
-
-              const wF = pEval.front.rankValue > oEval.front.rankValue ? 1 : (pEval.front.rankValue === oEval.front.rankValue ? 0 : -1);
-              const wR = pEval.rear.rankValue > oEval.rear.rankValue ? 1 : (pEval.rear.rankValue === oEval.rear.rankValue ? 0 : -1);
+          // (1) 對抗莊家嚴格 House Way 打法的輸贏統計
+          const dealerHW = hwMap.get(oppKey);
+          if (dealerHW) {
+            const dealerFront = dealerHW.front.rankValue;
+            const dealerRear = dealerHW.rear.rankValue;
+            for (let v = 0; v < evaluated.length; v++) {
+              const playerFront = evaluated[v].front.rankValue;
+              const playerRear = evaluated[v].rear.rankValue;
+              const wF = playerFront > dealerFront ? 1 : (playerFront === dealerFront ? 0 : -1);
+              const wR = playerRear > dealerRear ? 1 : (playerRear === dealerRear ? 0 : -1);
               const score = wF + wR;
-
-              // Payoff: +1 (Win), 0 (Tie), -1 (Loss). Fair Zero-Sum without commission.
-              matrix[pi][oi] = score > 0 ? 1 : (score < 0 ? -1 : 0);
+              if (score > 0) stats[v].wins++;
+              else if (score < 0) stats[v].losses++;
+              else stats[v].ties++;
             }
           }
-          oppHandMatrices.push(matrix);
+
+          // (2) Game Theory payoff matrix：對手可能採用的所有未被支配排列
+          // 注意：分組必須以「矩陣的輸贏結果」為準 (而非對手牌的原始 rankValue)，
+          // 因為 Grid Search 只在乎輸贏訊號；許多不同的對手牌會產生完全相同的
+          // 輸贏矩陣，用結果分組才能讓 uniqueMatrices 維持很小，Grid Search 才會快。
+          const oppUniqueEvals = uniqueEvalsMap.get(oppKey);
+          // Matrix M [playerVarIndex][oppVarIndex] = payoff for player.
+          // 手牌的變化數 (evaluated.length) 與對手排列數 (oppUniqueEvals.length)
+          // 最多都是 3，故用固定寬度 3x3 的 base-3 編碼當作 Map key，比字串化更快。
+          const matrix = [];
+          let hashKey = 0;
+          for (let pi = 0; pi < 3; pi++) {
+            matrix[pi] = pi < evaluated.length ? [] : null;
+            const pFront = pi < evaluated.length ? evaluated[pi].front.rankValue : 0;
+            const pRear = pi < evaluated.length ? evaluated[pi].rear.rankValue : 0;
+            for (let oi = 0; oi < 3; oi++) {
+              let digit = 1; // 中立填補值 (對應 payoff 0)，用於超出實際維度的位置
+              if (pi < evaluated.length && oi < oppUniqueEvals.length) {
+                const [oFront, oRear] = oppUniqueEvals[oi];
+                const wF = pFront > oFront ? 1 : (pFront === oFront ? 0 : -1);
+                const wR = pRear > oRear ? 1 : (pRear === oRear ? 0 : -1);
+                const score = wF + wR;
+                // Payoff: +1 (Win), 0 (Tie), -1 (Loss). Fair Zero-Sum without commission.
+                const payoff = score > 0 ? 1 : (score < 0 ? -1 : 0);
+                matrix[pi][oi] = payoff;
+                digit = payoff + 1;
+              }
+              hashKey = hashKey * 3 + digit;
+            }
+          }
+          // 對手排列數也要納入 key，避免與其他維度但恰好同 payoff 的矩陣碰撞
+          hashKey = hashKey * 4 + oppUniqueEvals.length;
+
+          let entry = uniqueMatricesMap.get(hashKey);
+          if (!entry) {
+            entry = { M: matrix, count: 0 };
+            uniqueMatricesMap.set(hashKey, entry);
+          }
+          entry.count += 1;
         }
       }
     }
   }
 
-  // 1.5 Aggregate identical opponent matrices to drastically speed up Grid Search
-  const uniqueMatricesMap = new Map();
-  for (let mIdx = 0; mIdx < oppHandMatrices.length; mIdx++) {
-    const M = oppHandMatrices[mIdx];
-    // Encode matrix into a string hash
-    const hash = M.map(row => row.join(',')).join('|');
-    const existing = uniqueMatricesMap.get(hash);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      uniqueMatricesMap.set(hash, { M, count: 1 });
-    }
-  }
   const uniqueMatrices = Array.from(uniqueMatricesMap.values());
-  const matrixCount = oppHandMatrices.length;
+  const matrixCount = totalCombinations;
 
   // 2. Grid Search to find optimal [p1, p2, p3...] (up to 3 variations usually)
   let bestGTEv = -Infinity;
@@ -783,12 +821,12 @@ export const analyzeHand = (handTiles, discardPile = []) => {
   // 寫入勝率與 Game Theory 結果到每一個 variation
   evaluated.forEach((ev, idx) => {
     ev.isHouseWay = (ev === houseWayBest);
-    ev.winRateStats = winRates.stats[idx];
-    ev.winPercentage = ((ev.winRateStats.wins / winRates.totalCombinations) * 100).toFixed(2);
-    ev.lossPercentage = ((ev.winRateStats.losses / winRates.totalCombinations) * 100).toFixed(2);
-    ev.tiePercentage = ((ev.winRateStats.ties / winRates.totalCombinations) * 100).toFixed(2);
+    ev.winRateStats = stats[idx];
+    ev.winPercentage = ((ev.winRateStats.wins / totalCombinations) * 100).toFixed(2);
+    ev.lossPercentage = ((ev.winRateStats.losses / totalCombinations) * 100).toFixed(2);
+    ev.tiePercentage = ((ev.winRateStats.ties / totalCombinations) * 100).toFixed(2);
     // 公平對決: 勝率 EV (無視佣金)
-    const hwExpectedValue = (ev.winRateStats.wins - ev.winRateStats.losses) / winRates.totalCombinations;
+    const hwExpectedValue = (ev.winRateStats.wins - ev.winRateStats.losses) / totalCombinations;
     ev.ev = hwExpectedValue;
 
     // Game Theory Ratio
